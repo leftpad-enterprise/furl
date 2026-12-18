@@ -1,88 +1,135 @@
-use anyhow::Result;
-use camino::Utf8PathBuf;
-use clap::Parser;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 
-use crate::model::{FrequencyModel, Sym};
-
-mod encode;
-mod model;
+use anyhow::{Context, Result};
+use camino::{Utf8Path, Utf8PathBuf};
+use clap::{Parser, Subcommand};
+use furl_core::{
+    DEFAULT_MAX_TOTAL, EntropyStats, FstModel, ModelVersion, Trainer, Url, measure_url,
+    normalize_url,
+};
 
 #[derive(Parser)]
-struct Args {
-    #[clap(short = 'o', long)]
-    max_order: u32,
-    corpus: Utf8PathBuf,
+#[command(name = "furl", about = "Stateless URL compressor")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
 }
 
-fn parse_freqs<'a>(input: impl Iterator<Item = &'a str>, max_order: usize) -> FrequencyModel {
-    let mut freqs = FrequencyModel::new();
+#[derive(Subcommand)]
+enum Command {
+    /// Train an FST model from a newline-delimited URL corpus and write it to a `.furl` file.
+    Train {
+        #[arg(short = 'o', long, default_value_t = 6)]
+        max_order: usize,
+        #[arg(long, default_value_t = 16)]
+        min_count: u32,
+        #[arg(long, default_value_t = DEFAULT_MAX_TOTAL)]
+        max_total: u16,
+        #[arg(long, default_value_t = 0)]
+        model_version: u8,
+        #[arg(long)]
+        max_urls: Option<usize>,
+        corpus: Utf8PathBuf,
+        output: Utf8PathBuf,
+    },
 
-    for line in input {
-        // pad input on left a zero byte and terminate with a zero byte (EOF)
-        let padded = [0u8; 1]
-            .into_iter()
-            .chain(line.bytes())
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
+    /// Measure theoretical compression of one URL (or a file of URLs) against a `.furl` model.
+    Eval {
+        model: Utf8PathBuf,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        url_file: Option<Utf8PathBuf>,
+    },
+}
 
-        // record the frequency of each symbol for all prefixes of length up to `max_order`
-        for pos in 0..padded.len() {
-            let sym = Sym(padded[pos]);
-            for prefix_len in 0..=max_order.min(pos) {
-                if pos == 0 && prefix_len == 0 {
-                    // don't record the leading zero byte as a symbol in the empty context
-                    continue;
-                }
+fn load_urls(path: &Utf8Path, limit: Option<usize>) -> Result<Vec<Url>> {
+    let file = File::open(path).with_context(|| format!("failed to open {path}"))?;
+    BufReader::new(file)
+        .lines()
+        .filter_map(|res| match res {
+            Ok(line) => normalize_url(&line).ok().map(Ok),
+            Err(err) => Some(Err(err.into())),
+        })
+        .take(limit.unwrap_or(usize::MAX))
+        .collect()
+}
 
-                let prefix = padded[pos - prefix_len..pos].to_vec();
-
-                freqs.update(&prefix, sym);
-            }
-        }
-    }
-
-    // input.par_bridge().map();
-
-    freqs.finish();
-
-    freqs
+fn fmt_mib(bytes: usize) -> String {
+    format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    match Cli::parse().cmd {
+        Command::Train {
+            max_order,
+            min_count,
+            max_total,
+            model_version,
+            max_urls,
+            corpus,
+            output,
+        } => {
+            let version = ModelVersion::new(model_version)
+                .with_context(|| format!("model_version must be 0..={}", ModelVersion::MAX))?;
 
-    let input = std::fs::read_to_string(args.corpus)?;
-    let freqs = parse_freqs(input.lines().map(str::trim), args.max_order as usize);
+            let mut trainer = Trainer::new(max_order)?;
+            for u in load_urls(&corpus, max_urls)? {
+                trainer.observe_url(u.as_str().as_bytes())?;
+            }
+            let bytes = trainer.to_fst_bytes(min_count, max_total, version)?;
+            fs::write(&output, &bytes)?;
 
-    // println!("{:?}", freqs);
+            let hdr = FstModel::from_bytes(bytes)?.header();
+            println!(
+                "wrote {output} ({}, {} contexts, {} entries, v{})",
+                fmt_mib(fs::metadata(&output)?.len() as usize),
+                hdr.num_contexts,
+                hdr.num_entries,
+                hdr.model_version.as_u8()
+            );
+        }
+        Command::Eval {
+            model,
+            url,
+            url_file,
+        } => {
+            let fst = FstModel::open_mmap(model.as_std_path())?;
+            let hdr = fst.header();
+            println!(
+                "Loaded {model}: v{}, max_order={}, contexts={}, fst={}",
+                hdr.model_version.as_u8(),
+                hdr.max_order,
+                hdr.num_contexts,
+                fmt_mib(hdr.fst_len as usize),
+            );
 
-    let s = "\0https://dictionary.cambridge.org/dictionary/english/please\0";
-    let mut bits = 0.0;
-    // *do* encode the terminating zero byte, but not the leading one
-    // (only used for indicating the start of the string in the model)
-    for i in 1..s.len() {
-        let prefix = &s.as_bytes()[i.saturating_sub(args.max_order as usize)..i];
-        let sym = Sym(s.as_bytes()[i]);
+            let urls = if let Some(u) = url {
+                vec![normalize_url(&u)?]
+            } else if let Some(path) = url_file {
+                load_urls(&path, None)?
+            } else {
+                vec![normalize_url(
+                    "https://dictionary.cambridge.org/dictionary/english/please",
+                )?]
+            };
 
-        let evs = crate::encode::events_for_symbol(&freqs, prefix, args.max_order as usize, sym);
-        println!(
-            "prefix: {:?}, sym: {:?}, events: {:?}",
-            bstr::BStr::new(prefix),
-            sym.0 as char,
-            evs
-        );
-
-        for ev in evs {
-            bits += ev.entropy();
+            let mut stats = EntropyStats::default();
+            for u in &urls {
+                measure_url(&fst, u.as_str().as_bytes(), &mut stats)?;
+            }
+            println!(
+                "URLs: {} | raw bytes: {} | est. bits: {:.2} ({:.2} B) | {:.4} bits/B ({:.2}% of original)",
+                urls.len(),
+                stats.raw_bytes,
+                stats.bits,
+                stats.bits / 8.0,
+                stats.bits_per_byte(),
+                stats.ratio_pct()
+            );
         }
     }
-
-    println!(
-        "est. bits to encode: {:.2} ({:.2} bytes, {:.2}% of original)",
-        bits,
-        bits / 8.0,
-        bits / (s.len() * 8) as f64 * 100.0
-    );
 
     Ok(())
 }

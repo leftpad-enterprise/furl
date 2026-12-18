@@ -4,3 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+fst = "0.4"
+memmap2 = "0.9"
+thiserror = "2"
+url = "2.5.8"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "codec"
+harness = false

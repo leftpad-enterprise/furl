@@ -3,10 +3,13 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use anyhow::Result;
+use clap::{Parser, Subcommand};
+use furl_core::normalize_url;
 use polars::prelude::*;
 use rand::prelude::*;
 use tikv_jemallocator::Jemalloc;
 
+mod blend;
 mod download;
 
 #[global_allocator]
@@ -17,8 +20,22 @@ const SAMPLE_FILES: usize = 8; // how many of the ~300 index part-files to actua
 const MAX_URL_SAMPLE: usize = 5_000_000; // final cap on the URL list; usize::MAX to keep everything
 const OUTPUT_PATH: &str = "urls.txt";
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Parser)]
+#[command(name = "cc-urls", about = "Corpus downloader and blender for furl")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Fetch and extract English HTML URLs from Common Crawl index Parquet files.
+    CommonCrawl,
+    /// Build a blended corpus from Hacker News, Reddit, Simple Wikipedia, and local Common Crawl.
+    Blend(blend::BlendArgs),
+}
+
+async fn run_common_crawl() -> Result<()> {
     let data_dir = PathBuf::from("cc-index-data");
     fs::create_dir_all(&data_dir)?;
 
@@ -57,10 +74,23 @@ async fn main() -> Result<()> {
 
     let urls = df.column("url")?.str()?;
     let mut writer = BufWriter::new(File::create(OUTPUT_PATH)?);
-    for url in urls.no_null_iter() {
-        writeln!(writer, "{url}")?;
+    let mut written = 0usize;
+    for raw in urls.no_null_iter() {
+        if let Ok(url) = normalize_url(raw) {
+            writeln!(writer, "{url}")?;
+            written += 1;
+        }
     }
 
-    println!("wrote {} urls to {OUTPUT_PATH}", df.height());
+    println!("wrote {written} normalized urls to {OUTPUT_PATH}");
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::CommonCrawl => run_common_crawl().await,
+        Command::Blend(args) => blend::run_blend(args).await,
+    }
 }

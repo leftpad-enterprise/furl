@@ -21,7 +21,7 @@ const BASE_URL: &str = "https://data.commoncrawl.org/";
 
 static APP_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
 
-fn new_client() -> Result<ClientWithMiddleware> {
+pub(crate) fn new_client() -> Result<ClientWithMiddleware> {
     let retry_policy = ExponentialBackoff::builder()
         .retry_bounds(Duration::from_secs(1), Duration::from_secs(3600))
         .jitter(Jitter::Bounded)
